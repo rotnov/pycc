@@ -54,6 +54,7 @@ mod instance;
 /// Call-before-`def` `NameError` (issue #22, #1490).
 mod name_error;
 pub use name_error::pycc_rt_name_error;
+mod float;
 /// `<< >> & | ^` over encoded ints (#1210).
 mod int_bitwise;
 mod int_encoding;
@@ -77,6 +78,7 @@ pub use exception::{
     pycc_rt_exception_type_matches, pycc_rt_exception_value, pycc_rt_ext_pending_message,
     pycc_rt_ext_pending_type,
 };
+pub use float::{pycc_rt_float_div, pycc_rt_float_floordiv, pycc_rt_float_floormod};
 pub use hash::{pycc_rt_hash_int, pycc_rt_hash_pointer, pycc_rt_hash_slot_int, pycc_rt_hash_tuple};
 pub use instance::{
     PyInstanceObj, pycc_rt_ext_instance_carrier, pycc_rt_ext_instance_class,
@@ -738,79 +740,6 @@ pub extern "C" fn pycc_rt_int_untag_checked(tagged: i64) -> i64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn pycc_rt_int_from_i64(v: i64) -> i64 {
     fits_smallint(v).unwrap_or_else(|| tag_bigint(bigint_from_i128(v as i128)))
-}
-
-/// Python true division rejects both positive and negative zero divisors.
-/// D-173 (#382): a zero divisor now sets the pending exception state and
-/// returns 0.0 instead of panicking. Generated code checks
-/// `pycc_rt_exception_active()` after this call.
-fn float_div(a: f64, b: f64) -> f64 {
-    if b == 0.0 {
-        // D-173: set the pending exception flag instead of panicking.
-        raise_builtin(
-            EXCEPTION_TYPE_ZERO_DIV_ERROR,
-            "ZeroDivisionError",
-            "float division by zero",
-        );
-        return 0.0;
-    }
-    a / b
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn pycc_rt_float_div(a: f64, b: f64) -> f64 {
-    float_div(a, b)
-}
-
-/// CPython-compatible float floor-division and modulo. Computing both from
-/// the same adjusted remainder avoids the off-by-one quotient produced by a
-/// naive `(a / b).floor()` for values such as `1.0 // 0.1`.
-fn float_divmod(a: f64, b: f64) -> (f64, f64) {
-    if b == 0.0 {
-        // D-173: set the pending exception flag instead of panicking.
-        raise_builtin(
-            EXCEPTION_TYPE_ZERO_DIV_ERROR,
-            "ZeroDivisionError",
-            "float floor division or modulo by zero",
-        );
-        return (0.0, 0.0);
-    }
-
-    let mut modulo = a % b;
-    let mut div = (a - modulo) / b;
-    if modulo != 0.0 {
-        if (b < 0.0) != (modulo < 0.0) {
-            modulo += b;
-            div -= 1.0;
-        }
-    } else {
-        modulo = 0.0_f64.copysign(b);
-    }
-
-    let floordiv = if div != 0.0 {
-        let mut floored = div.floor();
-        if div - floored > 0.5 {
-            floored += 1.0;
-        }
-        floored
-    } else {
-        0.0_f64.copysign(a / b)
-    };
-    (floordiv, modulo)
-}
-
-/// Python's `//` on `float`: floors toward negative infinity and snaps the
-/// quotient the same way CPython does after floating-point remainder error.
-#[unsafe(no_mangle)]
-pub extern "C" fn pycc_rt_float_floordiv(a: f64, b: f64) -> f64 {
-    float_divmod(a, b).0
-}
-
-/// Python's `%` on `float`: result takes the divisor's sign, including
-/// signed zero.
-#[unsafe(no_mangle)]
-pub extern "C" fn pycc_rt_float_floormod(a: f64, b: f64) -> f64 {
-    float_divmod(a, b).1
 }
 
 /// Python's `**` on `float`: unlike `int_pow`, a negative exponent is
@@ -3243,64 +3172,6 @@ mod tests {
             "test setup: expected this addition to overflow into a real bigint"
         );
         int_untag_checked(bigint_tagged);
-    }
-
-    #[test]
-    fn pycc_rt_float_floordiv_matches_python_floor_semantics() {
-        assert_eq!(pycc_rt_float_floordiv(7.0, 2.0), 3.0);
-        assert_eq!(pycc_rt_float_floordiv(-7.0, 2.0), -4.0);
-        assert_eq!(pycc_rt_float_floordiv(1.0, 0.1), 9.0);
-
-        // Exercises CPython's quotient snap-up correction: the intermediate
-        // quotient is -5603572390.000001, whose `floor()` alone is one low.
-        assert_eq!(
-            pycc_rt_float_floordiv(
-                f64::from_bits(0x8ec2_3615_82f2_e770),
-                f64::from_bits(0x0cbb_eab0_bc9a_0e0c),
-            ),
-            -5_603_572_390.0
-        );
-
-        let negative_zero = pycc_rt_float_floordiv(-0.0, 2.0);
-        assert_eq!(negative_zero, 0.0);
-        assert!(negative_zero.is_sign_negative());
-    }
-
-    #[test]
-    fn pycc_rt_float_div_computes_a_nonzero_division() {
-        assert_eq!(pycc_rt_float_div(7.0, 2.0), 3.5);
-    }
-
-    #[test]
-    fn float_div_rejects_a_zero_divisor() {
-        // D-173: float division by zero now sets the exception flag
-        // instead of panicking.
-        pycc_rt_exception_clear();
-        let result = float_div(1.0, -0.0);
-        assert_eq!(pycc_rt_exception_active(), 1);
-        assert_eq!(result, 0.0);
-        pycc_rt_exception_clear();
-    }
-
-    #[test]
-    fn float_divmod_rejects_a_zero_divisor() {
-        // D-173: float floor division/modulo by zero now sets the
-        // exception flag instead of panicking.
-        pycc_rt_exception_clear();
-        let (q, r) = float_divmod(1.0, 0.0);
-        assert_eq!(pycc_rt_exception_active(), 1);
-        assert_eq!(q, 0.0);
-        assert_eq!(r, 0.0);
-        pycc_rt_exception_clear();
-    }
-
-    #[test]
-    fn pycc_rt_float_floormod_matches_python_floor_semantics() {
-        assert_eq!(pycc_rt_float_floormod(-7.0, 2.0), 1.0);
-        assert_eq!(pycc_rt_float_floormod(7.0, 2.0), 1.0);
-        let negative_zero = pycc_rt_float_floormod(8.0, -2.0);
-        assert_eq!(negative_zero, 0.0);
-        assert!(negative_zero.is_sign_negative());
     }
 
     #[test]
